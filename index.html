@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>intent-receipt</title>
+<style>
+  :root { --bg:#0f0e0b; --panel:#1a1812; --line:#3a3322; --gold:#d9ad4a; --text:#ece6d6; --dim:#9d947d; --ok:#8fbf6f; --bad:#e0735c; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { color:var(--gold); margin:0; }
+  p { color:var(--dim); margin:4px 0 16px; }
+  label { display:block; margin:14px 0 4px; color:var(--gold); }
+  textarea { box-sizing:border-box; width:100%; padding:10px; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; font:13px/1.45 ui-monospace,monospace; resize:vertical; }
+  button { padding:8px 16px; margin:12px 8px 0 0; border:1px solid var(--gold); border-radius:6px; background:transparent; color:var(--gold); cursor:pointer; font:inherit; }
+  button.primary { background:var(--gold); color:var(--bg); font-weight:600; }
+  #result { margin-top:24px; border-top:1px solid var(--line); padding-top:16px; }
+  #verdict { font-size:20px; font-weight:700; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  ul { list-style:none; padding:0; }
+  li { padding:6px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere; }
+  code { font:13px ui-monospace,monospace; overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <h1>intent-receipt</h1>
+  <p>Fail-closed pre-check for agent-written machine code. It does not run the code and is not a verifier.</p>
+
+  <div>Presets (demo data):
+    <button type="button" id="good">Good leaf (demo data)</button>
+    <button type="button" id="bad">Raw syscall (demo data)</button>
+  </div>
+
+  <label for="intent">Intent</label>
+  <textarea id="intent" rows="5"></textarea>
+  <label for="tests">Tests JSON</label>
+  <textarea id="tests" rows="8" spellcheck="false"></textarea>
+  <label for="hex">Program bytes (hex)</label>
+  <textarea id="hex" rows="3" spellcheck="false"></textarea>
+  <button type="button" id="check" class="primary">Check</button>
+
+  <section id="result" hidden aria-live="polite">
+    <div id="verdict"></div>
+    <ul id="checks"></ul>
+    <div>Receipt: <code id="receipt"></code></div>
+  </section>
+</main>
+<script>
+"use strict";
+// --- core: mirrors intent_receipt.py ---
+const MAX_BYTES = 1048576, MAX_DEPTH = 32;
+const FORBIDDEN = [
+  ["syscall", "raw syscall 0f 05", (a, b) => a === 0x0f && b === 0x05],
+  ["indirect_jump", "indirect jump ff e0..e7", (a, b) => a === 0xff && b >= 0xe0 && b <= 0xe7],
+  ["infinite_loop", "self-loop eb fe", (a, b) => a === 0xeb && b === 0xfe],
+  ["input_write", "write to input c6 07", (a, b) => a === 0xc6 && b === 0x07],
+];
+const utf8 = new TextEncoder();
+
+function parseHex(text) {
+  const groups = text.split(/[ \t\r\n\f\v]+/).filter(Boolean);
+  if (!groups.every(g => /^(?:[0-9a-fA-F]{2})+$/.test(g))) throw new Error("expected pairs of hex digits");
+  const s = groups.join("");
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(2 * i, 2), 16);
+  return out;
+}
+
+// JSON.parse silently keeps the last duplicate key, so scan valid JSON for repeats.
+function rejectDuplicateKeys(text) {
+  const stack = [];
+  for (const [token, str, colon] of text.matchAll(/("(?:[^"\\]|\\.)*")(\s*:)?|[{}\[\]]/g)) {
+    if (token === "{" || token === "[") stack.push(new Set());
+    else if (token === "}" || token === "]") stack.pop();
+    else if (colon) {
+      const key = JSON.parse(str), seen = stack[stack.length - 1];
+      if (seen.has(key)) throw new Error("duplicate object key");
+      seen.add(key);
+    }
+  }
+}
+
+// Python sorts keys by code point, not by UTF-16 unit.
+function byCodePoint(a, b) {
+  const x = Array.from(a), y = Array.from(b);
+  for (let i = 0; i < x.length && i < y.length; i++) {
+    const d = x[i].codePointAt(0) - y[i].codePointAt(0);
+    if (d) return d;
+  }
+  return x.length - y.length;
+}
+
+function canonical(v, depth = 0) {
+  if (depth > MAX_DEPTH) throw new Error("nested too deeply");
+  if (typeof v === "number" && !Number.isSafeInteger(v)) throw new Error("numbers must be integers within +/-(2^53-1)");
+  if (typeof v === "string" && /\p{Surrogate}/u.test(v)) throw new Error("string has an unpaired surrogate");
+  if (Array.isArray(v)) return "[" + v.map(x => canonical(x, depth + 1)).join(",") + "]";
+  if (v !== null && typeof v === "object") {
+    return "{" + Object.keys(v).sort(byCodePoint)
+      .map(k => canonical(k, depth + 1) + ":" + canonical(v[k], depth + 1)).join(",") + "}";
+  }
+  return JSON.stringify(v);
+}
+
+function canonicalTests(text) {
+  const data = JSON.parse(text);
+  rejectDuplicateKeys(text);
+  const json = canonical(data);
+  const cases = data && data.cases;
+  if (!Array.isArray(cases) || !cases.length) throw new Error("need a non-empty 'cases' list");
+  cases.forEach((c, i) => {
+    if (c === null || typeof c !== "object" || Array.isArray(c)) throw new Error(`case ${i}: not an object`);
+    for (const key of ["name", "stdin_hex", "stdout"]) {
+      if (typeof c[key] !== "string") throw new Error(`case ${i}: '${key}' must be a string`);
+    }
+    if (!c.name) throw new Error(`case ${i}: 'name' is empty`);
+    parseHex(c.stdin_hex);
+    if (!Number.isInteger(c.exit) || c.exit < 0 || c.exit > 255) throw new Error(`case ${i}: 'exit' must be an integer 0..255`);
+  });
+  return [utf8.encode(json), cases.length];
+}
+
+async function evaluate(intent, tests, hexText) {
+  const checks = [];
+  const add = (name, ok, detail) => checks.push({ name, ok, detail });
+
+  let program = new Uint8Array();
+  try {
+    program = parseHex(hexText);
+    add("hex", program.length > 0, program.length ? `${program.length} bytes` : "no bytes");
+  } catch (e) {
+    add("hex", false, e.message);
+  }
+
+  if (program.length) {
+    const last = program[program.length - 1];
+    add("size", program.length <= MAX_BYTES, `${program.length} of ${MAX_BYTES} max`);
+    add("ret", last === 0xc3, `last byte is ${last.toString(16).padStart(2, "0")}, need c3`);
+    for (const [name, label, match] of FORBIDDEN) {
+      const at = program.findIndex((a, i) => match(a, program[i + 1]));
+      add(name, at < 0, at < 0 ? `no ${label}` : `${label} at offset ${at}`);
+    }
+  } else {
+    for (const name of ["size", "ret", ...FORBIDDEN.map(f => f[0])]) add(name, false, "not checked: no program bytes");
+  }
+
+  const intentBytes = utf8.encode(intent);
+  if (/\p{Surrogate}/u.test(intent)) add("intent", false, "intent is not valid UTF-8");
+  else if (!/[^ \t\r\n\f\v]/.test(intent)) add("intent", false, "intent is empty");
+  else if (intent.includes("\n---\n{")) add("intent", false, "intent contains the receipt separator followed by '{'");
+  else add("intent", true, `${intentBytes.length} bytes`);
+
+  let testBytes;
+  try {
+    const [bytes, count] = canonicalTests(tests);
+    testBytes = bytes;
+    add("tests", true, `${count} cases`);
+  } catch (e) {
+    add("tests", false, e.message);
+  }
+
+  const failed = checks.filter(c => !c.ok).map(c => c.name);
+  let receipt = null;
+  if (!failed.length) {
+    const sep = utf8.encode("\n---\n");
+    const blob = await new Blob([intentBytes, sep, testBytes, sep, program]).arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", blob);
+    receipt = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+  }
+  return {
+    ok: !failed.length,
+    code: failed.length ? "REFUSED_" + failed[0].toUpperCase() : "OK",
+    byte_count: program.length,
+    receipt,
+    checks,
+  };
+}
+// --- end core ---
+
+// Demo data; same content as examples/, so receipts match the CLI.
+const DEMO_INTENT = `# Intent (demo data)
+
+Return the sum of all input bytes as an unsigned integer.
+Input pointer in rdi, length in rsi, result in rax. Do not modify the input.
+`;
+const DEMO_TESTS = `{
+  "cases": [
+    {"name": "empty", "stdin_hex": "", "stdout": "0", "exit": 0},
+    {"name": "abc", "stdin_hex": "616263", "stdout": "294", "exit": 0}
+  ]
+}
+`;
+const PRESETS = {
+  good: "31 c0 48 85 f6 74 11 31 d2 0f b6 0c 17 48 01 c8 48 ff c2 48 39 f2 72 f1 c3",
+  bad: "0f 05 c3",
+};
+
+const $ = id => document.getElementById(id);
+let run = 0; // bumps on every edit so a stale verdict is never shown
+
+function reset() {
+  run++;
+  $("result").hidden = true;
+}
+
+function show(report) {
+  $("verdict").textContent = (report.ok ? "PASSED PRE-CHECK" : "REFUSED") + ` (${report.code}, ${report.byte_count} bytes)`;
+  $("verdict").className = report.ok ? "ok" : "bad";
+  $("checks").replaceChildren(...report.checks.map(c => {
+    const li = document.createElement("li"), mark = document.createElement("strong");
+    mark.textContent = c.ok ? "PASS " : "FAIL ";
+    mark.className = c.ok ? "ok" : "bad";
+    li.append(mark, `${c.name}: ${c.detail}`);
+    return li;
+  }));
+  $("receipt").textContent = report.receipt || "none (refused)";
+  $("result").hidden = false;
+}
+
+async function check() {
+  reset();
+  const mine = run;
+  let report;
+  try {
+    report = await evaluate($("intent").value, $("tests").value, $("hex").value);
+  } catch (e) { // fail closed, e.g. crypto.subtle unavailable on plain http
+    report = { ok: false, code: "REFUSED_INTERNAL", byte_count: 0, receipt: null,
+               checks: [{ name: "internal", ok: false, detail: e.message }] };
+  }
+  if (mine === run) show(report);
+}
+
+function load(name) {
+  $("intent").value = DEMO_INTENT;
+  $("tests").value = DEMO_TESTS;
+  $("hex").value = PRESETS[name];
+  reset();
+}
+
+for (const id of ["intent", "tests", "hex"]) $(id).addEventListener("input", reset);
+for (const name of ["good", "bad"]) $(name).addEventListener("click", () => load(name));
+$("check").addEventListener("click", check);
+load("good");
+</script>
+</body>
+</html>
