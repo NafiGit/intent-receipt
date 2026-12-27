@@ -1,0 +1,6 @@
+{
+  "cases": [
+    {"name": "empty", "stdin_hex": "", "stdout": "0", "exit": 0},
+    {"name": "abc", "stdin_hex": "616263", "stdout": "294", "exit": 0}
+  ]
+}
